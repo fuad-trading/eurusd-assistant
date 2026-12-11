@@ -1,6 +1,7 @@
 
 const https = require("https");
 
+// بيانات الاتصال من متغيرات Railway
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
@@ -16,6 +17,7 @@ const PAIRS = [
   "NZD/USD"
 ];
 
+// إعدادات الفحص
 const INTERVAL = "5min";
 const CANDLE_MS = 5 * 60 * 1000;
 const SCAN_INTERVAL_MS = 15 * 60 * 1000;
@@ -24,9 +26,11 @@ const ALERT_OFFSET_MS = 60 * 1000;
 const ALERT_WINDOW_MS = 20 * 1000;
 const MAX_CANDLE_AGE_MS = 10 * 60 * 1000;
 
+// منع تكرار الفحص لنفس موعد الدخول
 let lastHandledEntry = null;
 let busy = false;
 
+// طلب بيانات بصيغة JSON
 function getJson(url) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, (res) => {
@@ -60,6 +64,7 @@ function getJson(url) {
   });
 }
 
+// إرسال رسالة إلى Telegram
 function sendTelegramMessage(message) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
@@ -112,6 +117,7 @@ function sendTelegramMessage(message) {
   });
 }
 
+// تحويل وقت الشمعة من UTC
 function parseUtcTime(value) {
   const normalized = value.includes("T")
     ? value
@@ -130,32 +136,35 @@ function parseUtcTime(value) {
   return timestamp;
 }
 
-function formatYemenTime(timestamp) {
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Aden",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23"
-  }).format(new Date(timestamp));
+// عرض المواعيد بتوقيت Pocket Option المحدد UTC+2
+function formatPocketOptionTime(timestamp) {
+  const date = new Date(timestamp + 2 * 60 * 60 * 1000);
+
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const year = date.getUTCFullYear();
+  const hour = String(date.getUTCHours()).padStart(2, "0");
+  const minute = String(date.getUTCMinutes()).padStart(2, "0");
+
+  return `${day}/${month}/${year}, ${hour}:${minute}`;
 }
 
+// تنسيق السعر حسب الزوج
 function formatPrice(pair, price) {
-  // أزواج الين تعرض عادة بثلاث خانات عشرية.
   return price.toFixed(pair.includes("JPY") ? 3 : 5);
 }
 
+// موعد الدخول التالي عند حد شمعة خمس دقائق
 function getNextEntryTime(now) {
   return (Math.floor(now / CANDLE_MS) + 1) * CANDLE_MS;
 }
 
+// فحص كل 15 دقيقة لتقليل استهلاك البيانات
 function isScheduledEntry(entryTime) {
-  // فحص الأزواج عند مواعيد الدخول كل 15 دقيقة فقط.
   return entryTime % SCAN_INTERVAL_MS === 0;
 }
 
+// جلب بيانات الأزواج السبعة
 async function getAllPairsData() {
   if (!API_KEY) {
     throw new Error("Missing TWELVE_DATA_API_KEY");
@@ -180,13 +189,12 @@ async function getAllPairsData() {
   return data;
 }
 
+// استخراج بيانات زوج من استجابة Twelve Data
 function getPairSeries(data, pair) {
-  // بعض الاستجابات تحتوي على values مباشرة لرمز واحد.
   if (Array.isArray(data.values)) {
     if (PAIRS.length === 1) return data;
   }
 
-  // استجابة متعددة الرموز: ابحث عن بيانات الزوج المطلوب.
   const candidates = [
     pair,
     pair.replace("/", ""),
@@ -201,7 +209,6 @@ function getPairSeries(data, pair) {
     }
   }
 
-  // محاولة إضافية عند اختلاف حالة الأحرف أو المسافات.
   for (const [key, item] of Object.entries(data)) {
     const normalizedKey = key.replace(/\s/g, "").toUpperCase();
 
@@ -217,6 +224,7 @@ function getPairSeries(data, pair) {
   return null;
 }
 
+// التحقق من الشموع المغلقة وحداثة البيانات
 function getClosedCandles(series) {
   if (!series || !Array.isArray(series.values)) {
     throw new Error("No candle data for pair");
@@ -269,11 +277,13 @@ function getClosedCandles(series) {
   return closed;
 }
 
+// حساب المتوسط الحسابي
 function average(values) {
   return values.reduce((sum, value) => sum + value, 0)
     / values.length;
 }
 
+// حساب RSI
 function calculateRsi(closes, period = 14) {
   if (closes.length < period + 1) return null;
 
@@ -298,6 +308,7 @@ function calculateRsi(closes, period = 14) {
   return 100 - 100 / (1 + rs);
 }
 
+// تحليل اتجاه السوق
 function analyzeMarket(candles) {
   const closes = candles.map(c => c.close);
   const latest = candles[candles.length - 1];
@@ -333,6 +344,7 @@ function analyzeMarket(candles) {
   };
 }
 
+// إعداد رسالة الإشارة بتوقيت Pocket Option UTC+2
 function buildSignalMessage(pair, signal, entryTime) {
   const direction = signal.direction === "BUY"
     ? "🟢 شراء ⬆️"
@@ -343,11 +355,12 @@ function buildSignalMessage(pair, signal, entryTime) {
     "زوج العملة: " + pair + "\n" +
     "الاتجاه: " + direction + "\n" +
     "موعد الدخول المقترح: " +
-    formatYemenTime(entryTime) + " بتوقيت اليمن\n" +
+    formatPocketOptionTime(entryTime) +
+    " بتوقيت Pocket Option (UTC+2)\n" +
     "مدة الصفقة: 5 دقائق\n" +
     "موعد الانتهاء: " +
-    formatYemenTime(entryTime + CANDLE_MS) +
-    " بتوقيت اليمن\n\n" +
+    formatPocketOptionTime(entryTime + CANDLE_MS) +
+    " بتوقيت Pocket Option (UTC+2)\n\n" +
     "السعر عند آخر شمعة مغلقة: " +
     formatPrice(pair, signal.close) + "\n" +
     "RSI: " + signal.rsi.toFixed(1) + "\n" +
@@ -358,6 +371,7 @@ function buildSignalMessage(pair, signal, entryTime) {
   );
 }
 
+// فحص فرص الدخول
 async function checkForSignal() {
   if (busy) return;
 
@@ -369,7 +383,7 @@ async function checkForSignal() {
     const alertTime = entryTime - ALERT_OFFSET_MS;
     const entryKey = String(entryTime);
 
-    // لا نفحص إلا قبل الدخول بدقيقة، ضمن نافذة 20 ثانية.
+    // لا نعمل إلا في نافذة الإرسال قبل الدخول
     if (
       now < alertTime ||
       now >= alertTime + ALERT_WINDOW_MS
@@ -377,24 +391,22 @@ async function checkForSignal() {
       return;
     }
 
-    // لا نفحص إلا مواعيد الدخول التي توافق دورة 15 دقيقة.
+    // الفحص المجدول كل 15 دقيقة
     if (!isScheduledEntry(entryTime)) {
       return;
     }
 
     if (lastHandledEntry === entryKey) return;
 
-    // منع تكرار طلبات API لنفس الموعد إذا تعثرت البيانات.
+    // منع تكرار طلب البيانات للموعد نفسه
     lastHandledEntry = entryKey;
 
     const data = await getAllPairsData();
 
-    const afterDataTime = Date.now();
-
-    // لا نرسل إشارات متأخرة.
+    // منع الإشارات إذا انتهت نافذة الإرسال
     if (
-      afterDataTime >= entryTime ||
-      afterDataTime >= alertTime + ALERT_WINDOW_MS
+      Date.now() >= entryTime ||
+      Date.now() >= alertTime + ALERT_WINDOW_MS
     ) {
       console.log("Signal window expired; skipped.");
       return;
@@ -419,15 +431,12 @@ async function checkForSignal() {
             "No qualifying setup:",
             pair,
             "Entry:",
-            formatYemenTime(entryTime)
+            formatPocketOptionTime(entryTime)
           );
           continue;
         }
 
-        signals.push({
-          pair,
-          signal
-        });
+        signals.push({ pair, signal });
       } catch (error) {
         console.error(
           "Pair analysis failed:",
@@ -437,24 +446,22 @@ async function checkForSignal() {
       }
     }
 
-    // فحص نهائي قبل إرسال أي رسالة.
-    if (Date.now() >= entryTime) {
-      console.log("Late signal blocked.");
-      return;
-    }
-
     if (signals.length === 0) {
       console.log(
         "No qualifying setups for entry:",
-        formatYemenTime(entryTime)
+        formatPocketOptionTime(entryTime)
       );
       return;
     }
 
+    // إرسال الإشارات المؤهلة فقط ما دام موعد الدخول لم يأتِ
     for (const item of signals) {
-      if (Date.now() >= entryTime) {
+      if (
+        Date.now() >= entryTime ||
+        Date.now() >= alertTime + ALERT_WINDOW_MS
+      ) {
         console.log(
-          "Remaining signals skipped; entry time passed."
+          "Remaining signals skipped; entry window expired."
         );
         break;
       }
@@ -473,7 +480,7 @@ async function checkForSignal() {
           item.pair,
           item.signal.direction,
           "Entry:",
-          formatYemenTime(entryTime)
+          formatPocketOptionTime(entryTime)
         );
       } catch (error) {
         console.error(
@@ -490,11 +497,13 @@ async function checkForSignal() {
   }
 }
 
+// تشغيل البوت
 async function start() {
   console.log("Multi-pair forex signal service started.");
   console.log("Pairs:", PAIRS.join(", "));
   console.log("Scan schedule: every 15 minutes.");
-  console.log("Entry timezone: Asia/Aden.");
+  console.log("Display timezone: Pocket Option UTC+2.");
+  console.log("Signal duration: 5 minutes.");
 
   if (!TOKEN || !CHAT_ID || !API_KEY) {
     console.error("Missing required environment variables.");
