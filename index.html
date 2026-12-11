@@ -1,0 +1,126 @@
+
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>مساعد التداول العربي</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;background:#0b1220;color:#f1f5f9;
+  font-family:Arial,sans-serif;padding:18px
+}
+header{text-align:center;padding:20px 0}
+h1{font-size:25px;color:#60a5fa;margin:8px}
+p{color:#aab7ca;line-height:1.8}
+.card{
+  background:#151f30;border:1px solid #29364b;
+  border-radius:16px;padding:18px;margin:14px 0
+}
+.label{color:#9caec5;font-size:14px}
+.value{font-size:23px;font-weight:bold;margin-top:10px}
+.status{
+  padding:12px;border-radius:10px;
+  background:#332919;color:#fbbf24;text-align:center
+}
+.row{display:flex;justify-content:space-between;gap:10px;
+align-items:center;margin:16px 0}
+button{
+  border:0;border-radius:10px;padding:13px;
+  background:#2563eb;color:white;font-size:16px;
+  width:100%;margin-top:10px
+}
+.small{font-size:12px;color:#94a3b8}
+footer{text-align:center;color:#64748b;margin-top:25px}
+</style>
+</head>
+<body>
+<header>
+  <div style="font-size:35px">📊</div>
+  <h1>مساعد التداول العربي</h1>
+  <p>متابعة زوج اليورو مقابل الدولار</p>
+</header>
+
+<div class="card">
+  <div class="label">زوج التداول</div>
+  <div class="value">EUR / USD</div>
+  <div class="row">
+    <span class="label">توقيت اليمن</span>
+    <strong id="clock">--:--:--</strong>
+  </div>
+  <div class="row">
+    <span class="label">التاريخ</span>
+    <strong id="date">--/--/----</strong>
+  </div>
+</div>
+
+<div class="card">
+  <div class="label">حالة الإشارات</div>
+  <div class="status" style="margin-top:14px">
+    لا توجد إشارة مؤكدة حاليًا
+  </div>
+  <p>
+    ستظهر الإشارة هنا بعد ربط الموقع ببيانات السوق
+    الحقيقية وتشغيل نظام التحليل.
+  </p>
+</div>
+
+<div class="card">
+  <div class="label">تفاصيل الإشارة القادمة</div>
+  <div class="row">
+    <span>الاتجاه</span>
+    <strong>بانتظار التحليل</strong>
+  </div>
+  <div class="row">
+    <span>وقت إرسال الإشارة</span>
+    <strong>--:--</strong>
+  </div>
+  <div class="row">
+    <span>وقت الدخول</span>
+    <strong>--:--</strong>
+  </div>
+  <div class="row">
+    <span>مدة الصفقة</span>
+    <strong>60 ثانية</strong>
+  </div>
+  <p class="small">
+    لا يتم عرض شراء أو بيع قبل توفر بيانات وتحليل صالحين.
+  </p>
+</div>
+
+<div class="card">
+  <h3>📲 ربط تيليجرام</h3>
+  <p>
+    هذه الواجهة أولية. إرسال التنبيهات تلقائيًا يتطلب
+    إعداد بوت تيليجرام وخدمة خلفية تعمل باستمرار.
+  </p>
+  <div class="status">البوت غير مربوط بعد</div>
+</div>
+
+<footer>
+  مساعد التداول العربي © 2026
+  <p class="small">أداة متابعة وتحليل وليست ضمانًا للربح.</p>
+</footer>
+
+<script>
+function updateClock(){
+  const now = new Date();
+  document.getElementById('clock').textContent =
+    new Intl.DateTimeFormat('ar-YE',{
+      timeZone:'Asia/Aden',
+      hour:'2-digit',minute:'2-digit',second:'2-digit',
+      hour12:false
+    }).format(now);
+
+  document.getElementById('date').textContent =
+    new Intl.DateTimeFormat('ar-YE',{
+      timeZone:'Asia/Aden',
+      year:'numeric',month:'2-digit',day:'2-digit'
+    }).format(now);
+}
+updateClock();
+setInterval(updateClock,1000);
+</script>
+</body>
+</html>
