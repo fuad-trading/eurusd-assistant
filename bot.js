@@ -5,12 +5,24 @@ const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
 
-const SYMBOL = "EUR/USD";
+// الأزواج الرئيسية السبعة
+const PAIRS = [
+  "EUR/USD",
+  "GBP/USD",
+  "USD/JPY",
+  "USD/CHF",
+  "AUD/USD",
+  "USD/CAD",
+  "NZD/USD"
+];
+
 const INTERVAL = "5min";
 const CANDLE_MS = 5 * 60 * 1000;
+const SCAN_INTERVAL_MS = 15 * 60 * 1000;
 const POLL_MS = 5000;
 const ALERT_OFFSET_MS = 60 * 1000;
 const ALERT_WINDOW_MS = 20 * 1000;
+const MAX_CANDLE_AGE_MS = 10 * 60 * 1000;
 
 let lastHandledEntry = null;
 let busy = false;
@@ -20,7 +32,9 @@ function getJson(url) {
     const req = https.get(url, (res) => {
       let body = "";
 
-      res.on("data", chunk => body += chunk);
+      res.on("data", chunk => {
+        body += chunk;
+      });
 
       res.on("end", () => {
         try {
@@ -64,7 +78,9 @@ function sendTelegramMessage(message) {
     }, (res) => {
       let response = "";
 
-      res.on("data", chunk => response += chunk);
+      res.on("data", chunk => {
+        response += chunk;
+      });
 
       res.on("end", () => {
         try {
@@ -77,7 +93,9 @@ function sendTelegramMessage(message) {
           ) {
             resolve(result);
           } else {
-            reject(new Error("Telegram send failed"));
+            reject(new Error(
+              result.description || "Telegram send failed"
+            ));
           }
         } catch {
           reject(new Error("Invalid Telegram response"));
@@ -124,7 +142,21 @@ function formatYemenTime(timestamp) {
   }).format(new Date(timestamp));
 }
 
-async function getClosedCandles() {
+function formatPrice(pair, price) {
+  // أزواج الين تعرض عادة بثلاث خانات عشرية.
+  return price.toFixed(pair.includes("JPY") ? 3 : 5);
+}
+
+function getNextEntryTime(now) {
+  return (Math.floor(now / CANDLE_MS) + 1) * CANDLE_MS;
+}
+
+function isScheduledEntry(entryTime) {
+  // فحص الأزواج عند مواعيد الدخول كل 15 دقيقة فقط.
+  return entryTime % SCAN_INTERVAL_MS === 0;
+}
+
+async function getAllPairsData() {
   if (!API_KEY) {
     throw new Error("Missing TWELVE_DATA_API_KEY");
   }
@@ -133,7 +165,7 @@ async function getClosedCandles() {
     "https://api.twelvedata.com/time_series"
   );
 
-  url.searchParams.set("symbol", SYMBOL);
+  url.searchParams.set("symbol", PAIRS.join(","));
   url.searchParams.set("interval", INTERVAL);
   url.searchParams.set("outputsize", "80");
   url.searchParams.set("timezone", "UTC");
@@ -141,15 +173,62 @@ async function getClosedCandles() {
 
   const data = await getJson(url);
 
-  if (data.status === "error" || !Array.isArray(data.values)) {
-    throw new Error(
-      data.message || "No market candles received"
-    );
+  if (data.status === "error") {
+    throw new Error(data.message || "Market API error");
+  }
+
+  return data;
+}
+
+function getPairSeries(data, pair) {
+  // بعض الاستجابات تحتوي على values مباشرة لرمز واحد.
+  if (Array.isArray(data.values)) {
+    if (PAIRS.length === 1) return data;
+  }
+
+  // استجابة متعددة الرموز: ابحث عن بيانات الزوج المطلوب.
+  const candidates = [
+    pair,
+    pair.replace("/", ""),
+    pair.replace("/", "_")
+  ];
+
+  for (const key of candidates) {
+    const item = data[key];
+
+    if (item && Array.isArray(item.values)) {
+      return item;
+    }
+  }
+
+  // محاولة إضافية عند اختلاف حالة الأحرف أو المسافات.
+  for (const [key, item] of Object.entries(data)) {
+    const normalizedKey = key.replace(/\s/g, "").toUpperCase();
+
+    if (
+      normalizedKey === pair.toUpperCase() &&
+      item &&
+      Array.isArray(item.values)
+    ) {
+      return item;
+    }
+  }
+
+  return null;
+}
+
+function getClosedCandles(series) {
+  if (!series || !Array.isArray(series.values)) {
+    throw new Error("No candle data for pair");
+  }
+
+  if (series.status === "error") {
+    throw new Error(series.message || "Pair data error");
   }
 
   const now = Date.now();
 
-  const candles = data.values.map(item => ({
+  const candles = series.values.map(item => ({
     time: parseUtcTime(item.datetime),
     open: Number(item.open),
     high: Number(item.high),
@@ -160,11 +239,11 @@ async function getClosedCandles() {
   const closed = candles
     .filter(c =>
       c.time + CANDLE_MS <= now &&
-      c.time <= now &&
       Number.isFinite(c.open) &&
       Number.isFinite(c.high) &&
       Number.isFinite(c.low) &&
       Number.isFinite(c.close) &&
+      c.open > 0 &&
       c.close > 0 &&
       c.high >= c.low &&
       c.high >= Math.max(c.open, c.close) &&
@@ -173,21 +252,18 @@ async function getClosedCandles() {
     .sort((a, b) => a.time - b.time);
 
   if (closed.length < 30) {
-    throw new Error(
-      "Not enough valid closed candles"
-    );
+    throw new Error("Not enough valid closed candles");
   }
 
   const latest = closed[closed.length - 1];
   const candleCloseTime = latest.time + CANDLE_MS;
 
-  // Reject data that is too old or unexpectedly ahead.
-  if (now - candleCloseTime > 10 * 60 * 1000) {
-    throw new Error("Stale market data; signal blocked");
+  if (candleCloseTime > now) {
+    throw new Error("Unclosed candle");
   }
 
-  if (candleCloseTime > now) {
-    throw new Error("Candle is not closed; signal blocked");
+  if (now - candleCloseTime > MAX_CANDLE_AGE_MS) {
+    throw new Error("Stale market data");
   }
 
   return closed;
@@ -250,7 +326,6 @@ function analyzeMarket(candles) {
 
   return {
     direction: buy ? "BUY" : "SELL",
-    candleTime: latest.time,
     close: latest.close,
     rsi,
     sma9,
@@ -258,8 +333,29 @@ function analyzeMarket(candles) {
   };
 }
 
-function getNextEntryTime(now) {
-  return (Math.floor(now / CANDLE_MS) + 1) * CANDLE_MS;
+function buildSignalMessage(pair, signal, entryTime) {
+  const direction = signal.direction === "BUY"
+    ? "🟢 شراء ⬆️"
+    : "🔴 بيع ⬇️";
+
+  return (
+    "📊 إشارة تداول تجريبية\n\n" +
+    "زوج العملة: " + pair + "\n" +
+    "الاتجاه: " + direction + "\n" +
+    "موعد الدخول المقترح: " +
+    formatYemenTime(entryTime) + " بتوقيت اليمن\n" +
+    "مدة الصفقة: 5 دقائق\n" +
+    "موعد الانتهاء: " +
+    formatYemenTime(entryTime + CANDLE_MS) +
+    " بتوقيت اليمن\n\n" +
+    "السعر عند آخر شمعة مغلقة: " +
+    formatPrice(pair, signal.close) + "\n" +
+    "RSI: " + signal.rsi.toFixed(1) + "\n" +
+    "SMA 9: " + formatPrice(pair, signal.sma9) + "\n" +
+    "SMA 21: " + formatPrice(pair, signal.sma21) + "\n\n" +
+    "⚠️ إشارة آلية تجريبية وليست ضمانًا للربح. " +
+    "تحقق من السعر على منصتك واختبرها بحساب تجريبي."
+  );
 }
 
 async function checkForSignal() {
@@ -273,7 +369,7 @@ async function checkForSignal() {
     const alertTime = entryTime - ALERT_OFFSET_MS;
     const entryKey = String(entryTime);
 
-    // Only check in the short window around 60 seconds before entry.
+    // لا نفحص إلا قبل الدخول بدقيقة، ضمن نافذة 20 ثانية.
     if (
       now < alertTime ||
       now >= alertTime + ALERT_WINDOW_MS
@@ -281,77 +377,112 @@ async function checkForSignal() {
       return;
     }
 
+    // لا نفحص إلا مواعيد الدخول التي توافق دورة 15 دقيقة.
+    if (!isScheduledEntry(entryTime)) {
+      return;
+    }
+
     if (lastHandledEntry === entryKey) return;
 
-    const candles = await getClosedCandles();
+    // منع تكرار طلبات API لنفس الموعد إذا تعثرت البيانات.
+    lastHandledEntry = entryKey;
 
-    // Do not send if market-data retrieval took too long.
+    const data = await getAllPairsData();
+
     const afterDataTime = Date.now();
 
+    // لا نرسل إشارات متأخرة.
     if (
       afterDataTime >= entryTime ||
-      afterDataTime >= alertTime + 30 * 1000
+      afterDataTime >= alertTime + ALERT_WINDOW_MS
     ) {
-      lastHandledEntry = entryKey;
       console.log("Signal window expired; skipped.");
       return;
     }
 
-    const signal = analyzeMarket(candles);
+    const signals = [];
 
-    // Mark this entry as handled even when no signal qualifies.
-    if (!signal) {
-      lastHandledEntry = entryKey;
+    for (const pair of PAIRS) {
+      try {
+        const series = getPairSeries(data, pair);
+
+        if (!series) {
+          console.log("No data returned for:", pair);
+          continue;
+        }
+
+        const candles = getClosedCandles(series);
+        const signal = analyzeMarket(candles);
+
+        if (!signal) {
+          console.log(
+            "No qualifying setup:",
+            pair,
+            "Entry:",
+            formatYemenTime(entryTime)
+          );
+          continue;
+        }
+
+        signals.push({
+          pair,
+          signal
+        });
+      } catch (error) {
+        console.error(
+          "Pair analysis failed:",
+          pair,
+          error.message
+        );
+      }
+    }
+
+    // فحص نهائي قبل إرسال أي رسالة.
+    if (Date.now() >= entryTime) {
+      console.log("Late signal blocked.");
+      return;
+    }
+
+    if (signals.length === 0) {
       console.log(
-        "No qualifying setup for entry:",
+        "No qualifying setups for entry:",
         formatYemenTime(entryTime)
       );
       return;
     }
 
-    const direction = signal.direction === "BUY"
-      ? "🟢 شراء ⬆️"
-      : "🔴 بيع ⬇️";
+    for (const item of signals) {
+      if (Date.now() >= entryTime) {
+        console.log(
+          "Remaining signals skipped; entry time passed."
+        );
+        break;
+      }
 
-    const message =
-      "📊 إشارة تداول تجريبية\n\n" +
-      "زوج العملة: EUR/USD\n" +
-      "الاتجاه: " + direction + "\n" +
-      "موعد الدخول المقترح: " +
-      formatYemenTime(entryTime) + " بتوقيت اليمن\n" +
-      "مدة الصفقة: 5 دقائق\n" +
-      "موعد الانتهاء: " +
-      formatYemenTime(entryTime + CANDLE_MS) +
-      " بتوقيت اليمن\n\n" +
-      "السعر عند آخر شمعة مغلقة: " +
-      signal.close.toFixed(5) + "\n" +
-      "RSI: " + signal.rsi.toFixed(1) + "\n" +
-      "SMA 9: " + signal.sma9.toFixed(5) + "\n" +
-      "SMA 21: " + signal.sma21.toFixed(5) + "\n\n" +
-      "⚠️ إشارة آلية تجريبية وليست ضمانًا للربح. " +
-      "تحقق من السعر على منصتك واختبرها بحساب تجريبي.";
+      const message = buildSignalMessage(
+        item.pair,
+        item.signal,
+        entryTime
+      );
 
-    // Recheck immediately before sending.
-    const beforeSend = Date.now();
+      try {
+        await sendTelegramMessage(message);
 
-    if (
-      beforeSend >= entryTime ||
-      beforeSend >= alertTime + 30 * 1000
-    ) {
-      lastHandledEntry = entryKey;
-      console.log("Late signal blocked.");
-      return;
+        console.log(
+          "Signal sent:",
+          item.pair,
+          item.signal.direction,
+          "Entry:",
+          formatYemenTime(entryTime)
+        );
+      } catch (error) {
+        console.error(
+          "Telegram send failed for:",
+          item.pair,
+          error.message
+        );
+      }
     }
-
-    await sendTelegramMessage(message);
-    lastHandledEntry = entryKey;
-
-    console.log(
-      "Signal sent:",
-      signal.direction,
-      "Entry:",
-      formatYemenTime(entryTime)
-    );
   } catch (error) {
     console.error("Signal check failed:", error.message);
   } finally {
@@ -360,7 +491,10 @@ async function checkForSignal() {
 }
 
 async function start() {
-  console.log("Forex signal service started.");
+  console.log("Multi-pair forex signal service started.");
+  console.log("Pairs:", PAIRS.join(", "));
+  console.log("Scan schedule: every 15 minutes.");
+  console.log("Entry timezone: Asia/Aden.");
 
   if (!TOKEN || !CHAT_ID || !API_KEY) {
     console.error("Missing required environment variables.");
