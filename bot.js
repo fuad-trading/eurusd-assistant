@@ -8,14 +8,16 @@ const API_KEY = process.env.TWELVE_DATA_API_KEY;
 const SYMBOL = "EUR/USD";
 const INTERVAL = "5min";
 const CANDLE_MS = 5 * 60 * 1000;
-const POLL_MS = 15 * 1000;
+const POLL_MS = 5000;
+const ALERT_OFFSET_MS = 60 * 1000;
+const ALERT_WINDOW_MS = 20 * 1000;
 
 let lastHandledEntry = null;
 let busy = false;
 
 function getJson(url) {
   return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
+    const req = https.get(url, (res) => {
       let body = "";
 
       res.on("data", chunk => body += chunk);
@@ -34,15 +36,21 @@ function getJson(url) {
           reject(new Error("Invalid API response"));
         }
       });
-    }).on("error", reject);
+    });
+
+    req.setTimeout(15000, () => {
+      req.destroy(new Error("Market API timeout"));
+    });
+
+    req.on("error", reject);
   });
 }
 
-function sendTelegramMessage(text) {
+function sendTelegramMessage(message) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
       chat_id: CHAT_ID,
-      text
+      text: message
     });
 
     const req = https.request({
@@ -77,13 +85,16 @@ function sendTelegramMessage(text) {
       });
     });
 
+    req.setTimeout(15000, () => {
+      req.destroy(new Error("Telegram request timeout"));
+    });
+
     req.on("error", reject);
     req.end(body);
   });
 }
 
 function parseUtcTime(value) {
-  // API timestamps are requested in UTC.
   const normalized = value.includes("T")
     ? value
     : value.replace(" ", "T");
@@ -101,7 +112,7 @@ function parseUtcTime(value) {
   return timestamp;
 }
 
-function getYemenTime(timestamp) {
+function formatYemenTime(timestamp) {
   return new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Aden",
     year: "numeric",
@@ -130,10 +141,7 @@ async function getClosedCandles() {
 
   const data = await getJson(url);
 
-  if (
-    data.status === "error" ||
-    !Array.isArray(data.values)
-  ) {
+  if (data.status === "error" || !Array.isArray(data.values)) {
     throw new Error(
       data.message || "No market candles received"
     );
@@ -141,19 +149,14 @@ async function getClosedCandles() {
 
   const now = Date.now();
 
-  const candles = data.values.map(item => {
-    const time = parseUtcTime(item.datetime);
+  const candles = data.values.map(item => ({
+    time: parseUtcTime(item.datetime),
+    open: Number(item.open),
+    high: Number(item.high),
+    low: Number(item.low),
+    close: Number(item.close)
+  }));
 
-    return {
-      time,
-      open: Number(item.open),
-      high: Number(item.high),
-      low: Number(item.low),
-      close: Number(item.close)
-    };
-  });
-
-  // Reject future candles and candles not yet closed.
   const closed = candles
     .filter(c =>
       c.time + CANDLE_MS <= now &&
@@ -162,23 +165,29 @@ async function getClosedCandles() {
       Number.isFinite(c.high) &&
       Number.isFinite(c.low) &&
       Number.isFinite(c.close) &&
-      c.close > 0
+      c.close > 0 &&
+      c.high >= c.low &&
+      c.high >= Math.max(c.open, c.close) &&
+      c.low <= Math.min(c.open, c.close)
     )
     .sort((a, b) => a.time - b.time);
 
   if (closed.length < 30) {
     throw new Error(
-      "Not enough valid closed candles; check market timestamps"
+      "Not enough valid closed candles"
     );
   }
 
   const latest = closed[closed.length - 1];
+  const candleCloseTime = latest.time + CANDLE_MS;
 
-  // Reject stale data instead of producing a signal.
-  if (now - (latest.time + CANDLE_MS) > 10 * 60 * 1000) {
-    throw new Error(
-      "Market candles are stale; no signal will be generated"
-    );
+  // Reject data that is too old or unexpectedly ahead.
+  if (now - candleCloseTime > 10 * 60 * 1000) {
+    throw new Error("Stale market data; signal blocked");
+  }
+
+  if (candleCloseTime > now) {
+    throw new Error("Candle is not closed; signal blocked");
   }
 
   return closed;
@@ -190,18 +199,12 @@ function average(values) {
 }
 
 function calculateRsi(closes, period = 14) {
-  if (closes.length < period + 1) {
-    return null;
-  }
+  if (closes.length < period + 1) return null;
 
   let gains = 0;
   let losses = 0;
 
-  for (
-    let i = closes.length - period;
-    i < closes.length;
-    i++
-  ) {
+  for (let i = closes.length - period; i < closes.length; i++) {
     const change = closes[i] - closes[i - 1];
 
     if (change > 0) gains += change;
@@ -216,7 +219,7 @@ function calculateRsi(closes, period = 14) {
   if (avgGain === 0) return 0;
 
   const rs = avgGain / avgLoss;
-  return 100 - (100 / (1 + rs));
+  return 100 - 100 / (1 + rs);
 }
 
 function analyzeMarket(candles) {
@@ -229,7 +232,6 @@ function analyzeMarket(candles) {
 
   if (rsi === null) return null;
 
-  // Strict preliminary rules; not a guarantee of success.
   const buy =
     sma9 > sma21 &&
     latest.close > sma9 &&
@@ -244,7 +246,7 @@ function analyzeMarket(candles) {
     rsi >= 33 &&
     rsi <= 46;
 
-  if (!buy && !sell) return null;
+  if (buy === sell) return null;
 
   return {
     direction: buy ? "BUY" : "SELL",
@@ -257,50 +259,57 @@ function analyzeMarket(candles) {
 }
 
 function getNextEntryTime(now) {
-  // Next five-minute boundary, based on UTC system time.
   return (Math.floor(now / CANDLE_MS) + 1) * CANDLE_MS;
 }
 
 async function checkForSignal() {
   if (busy) return;
+
   busy = true;
 
   try {
     const now = Date.now();
     const entryTime = getNextEntryTime(now);
-    const alertTime = entryTime - 60 * 1000;
+    const alertTime = entryTime - ALERT_OFFSET_MS;
     const entryKey = String(entryTime);
 
-    // Only evaluate during the minute before the proposed entry.
-    if (now < alertTime || now >= entryTime) {
+    // Only check in the short window around 60 seconds before entry.
+    if (
+      now < alertTime ||
+      now >= alertTime + ALERT_WINDOW_MS
+    ) {
       return;
     }
 
-    if (lastHandledEntry === entryKey) {
-      return;
-    }
+    if (lastHandledEntry === entryKey) return;
 
     const candles = await getClosedCandles();
-    const signal = analyzeMarket(candles);
 
-    if (!signal) {
-      lastHandledEntry = entryKey;
-      console.log(
-        "No strong signal for entry:",
-        getYemenTime(entryTime)
-      );
-      return;
-    }
+    // Do not send if market-data retrieval took too long.
+    const afterDataTime = Date.now();
 
-    // Do not send if processing took us past the entry time.
-    if (Date.now() >= entryTime) {
+    if (
+      afterDataTime >= entryTime ||
+      afterDataTime >= alertTime + 30 * 1000
+    ) {
       lastHandledEntry = entryKey;
       console.log("Signal window expired; skipped.");
       return;
     }
 
-    const isBuy = signal.direction === "BUY";
-    const direction = isBuy
+    const signal = analyzeMarket(candles);
+
+    // Mark this entry as handled even when no signal qualifies.
+    if (!signal) {
+      lastHandledEntry = entryKey;
+      console.log(
+        "No qualifying setup for entry:",
+        formatYemenTime(entryTime)
+      );
+      return;
+    }
+
+    const direction = signal.direction === "BUY"
       ? "🟢 شراء ⬆️"
       : "🔴 بيع ⬇️";
 
@@ -309,18 +318,30 @@ async function checkForSignal() {
       "زوج العملة: EUR/USD\n" +
       "الاتجاه: " + direction + "\n" +
       "موعد الدخول المقترح: " +
-      getYemenTime(entryTime) + " بتوقيت اليمن\n" +
+      formatYemenTime(entryTime) + " بتوقيت اليمن\n" +
       "مدة الصفقة: 5 دقائق\n" +
       "موعد الانتهاء: " +
-      getYemenTime(entryTime + CANDLE_MS) +
+      formatYemenTime(entryTime + CANDLE_MS) +
       " بتوقيت اليمن\n\n" +
       "السعر عند آخر شمعة مغلقة: " +
-      signal.close + "\n" +
+      signal.close.toFixed(5) + "\n" +
       "RSI: " + signal.rsi.toFixed(1) + "\n" +
       "SMA 9: " + signal.sma9.toFixed(5) + "\n" +
       "SMA 21: " + signal.sma21.toFixed(5) + "\n\n" +
-      "⚠️ إشارة آلية أولية وليست ضمانًا للربح. " +
-      "اختبرها على حساب تجريبي قبل أي تداول حقيقي.";
+      "⚠️ إشارة آلية تجريبية وليست ضمانًا للربح. " +
+      "تحقق من السعر على منصتك واختبرها بحساب تجريبي.";
+
+    // Recheck immediately before sending.
+    const beforeSend = Date.now();
+
+    if (
+      beforeSend >= entryTime ||
+      beforeSend >= alertTime + 30 * 1000
+    ) {
+      lastHandledEntry = entryKey;
+      console.log("Late signal blocked.");
+      return;
+    }
 
     await sendTelegramMessage(message);
     lastHandledEntry = entryKey;
@@ -329,7 +350,7 @@ async function checkForSignal() {
       "Signal sent:",
       signal.direction,
       "Entry:",
-      getYemenTime(entryTime)
+      formatYemenTime(entryTime)
     );
   } catch (error) {
     console.error("Signal check failed:", error.message);
@@ -342,14 +363,11 @@ async function start() {
   console.log("Forex signal service started.");
 
   if (!TOKEN || !CHAT_ID || !API_KEY) {
-    console.error(
-      "Missing required environment variables."
-    );
+    console.error("Missing required environment variables.");
     return;
   }
 
   await checkForSignal();
-
   setInterval(checkForSignal, POLL_MS);
 }
 
