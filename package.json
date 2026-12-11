@@ -1,0 +1,14 @@
+
+{
+  "name": "fuad-forex-signals-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Arabic Telegram forex signals bot",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
